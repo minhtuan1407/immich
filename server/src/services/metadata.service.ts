@@ -21,6 +21,7 @@ import {
   JobStatus,
   QueueName,
   SourceType,
+  TranscodePolicy,
 } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
 import { ReverseGeocodeResult } from 'src/repositories/map.repository.js';
@@ -227,7 +228,7 @@ export class MetadataService extends BaseService {
 
   @OnJob({ name: JobName.AssetExtractMetadata, queue: QueueName.MetadataExtraction })
   async handleMetadataExtraction(data: JobOf<JobName.AssetExtractMetadata>) {
-    const [{ metadata, reverseGeocoding }, asset] = await Promise.all([
+    const [{ ffmpeg, metadata, reverseGeocoding }, asset] = await Promise.all([
       this.getConfig({ withCache: true }),
       this.assetJobRepository.getForMetadataExtraction(data.id),
     ]);
@@ -237,8 +238,10 @@ export class MetadataService extends BaseService {
     }
 
     const isRaw = asset.type === AssetType.Image && mimeTypes.isRaw(asset.originalPath);
+    const scanPackets =
+      asset.type !== AssetType.Video || ffmpeg.transcode !== TranscodePolicy.Disabled || ffmpeg.realtime.enabled;
     const [exifResult, stats, dimensions] = await Promise.all([
-      this.getExifTags(asset),
+      this.getExifTags(asset, scanPackets),
       this.storageRepository.stat(asset.originalPath),
       // The EXIF dimensions of RAW files are unreliable as they can hold the size of a preview or padding
       isRaw ? this.mediaRepository.getImageMetadata(asset.originalPath).catch(() => null) : null,
@@ -558,14 +561,17 @@ export class MetadataService extends BaseService {
     return candidates;
   }
 
-  private async getExifTags(asset: { originalPath: string; files: AssetFile[]; type: AssetType }) {
+  private async getExifTags(
+    asset: { originalPath: string; files: AssetFile[]; type: AssetType },
+    scanPackets: boolean,
+  ) {
     const { sidecarFile } = getAssetFiles(asset.files);
     const shouldProbe = asset.type === AssetType.Video || asset.originalPath.toLowerCase().endsWith('.gif');
 
     const [mediaTags, sidecarTags, videoResult] = await Promise.all([
       this.metadataRepository.readTags(asset.originalPath),
       sidecarFile ? this.metadataRepository.readTags(sidecarFile.path) : null,
-      shouldProbe ? this.getVideoTags(asset.originalPath) : null,
+      shouldProbe ? this.getVideoTags(asset.originalPath, scanPackets) : null,
     ]);
 
     // prefer dates from sidecar tags
@@ -1107,11 +1113,12 @@ export class MetadataService extends BaseService {
     return Number.isFinite(seconds) ? Math.round(Duration.fromObject({ seconds }).toMillis()) : null;
   }
 
-  private async getVideoTags(originalPath: string) {
+  private async getVideoTags(originalPath: string, scanPackets: boolean) {
     const { videoStreams, audioStreams, format } = await this.mediaRepository.probe(originalPath);
     const video = videoStreams[0];
     const audio = audioStreams[0];
-    const packets = video?.timeBase ? await this.mediaRepository.probePackets(originalPath, video.index) : null;
+    const packets =
+      scanPackets && video?.timeBase ? await this.mediaRepository.probePackets(originalPath, video.index) : null;
 
     const tags: Pick<ImmichTags, 'Duration' | 'Orientation' | 'ImageWidth' | 'ImageHeight'> = {};
 
