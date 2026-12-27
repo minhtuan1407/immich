@@ -16,6 +16,7 @@ import {
   JobStatus,
   SourceType,
   StorageFolder,
+  TranscodePolicy,
 } from 'src/enum.js';
 import { ImmichTags } from 'src/repositories/metadata.repository.js';
 import { MetadataService, firstDateTime } from 'src/services/metadata.service.js';
@@ -752,6 +753,65 @@ describe(MetadataService.name, () => {
           }),
         }),
       );
+    });
+
+    it('should finish direct-play uploads without scanning every video packet', async () => {
+      const asset = AssetFactory.create({ type: AssetType.Video });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { transcode: TranscodePolicy.Disabled, realtime: { enabled: false } },
+      });
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.storage.stat.mockResolvedValue({ size: 10 * 1024 ** 3, mtime: new Date() } as Stats);
+      mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamHDR10);
+      mockReadTags({});
+
+      await sut.handleMetadataExtraction({ id: asset.id, source: 'upload' });
+
+      expect(mocks.media.probePackets).not.toHaveBeenCalled();
+      expect(mocks.asset.upsertExif).toHaveBeenCalledWith(
+        expect.objectContaining({
+          exif: expect.objectContaining({ fileSizeInByte: 10 * 1024 ** 3, fps: 59.94 }),
+          video: expect.objectContaining({ codecName: 'hevc', timeBase: 600, timeBaseNum: 1 }),
+          audio: expect.objectContaining({ codecName: 'mp3' }),
+          keyframes: undefined,
+        }),
+      );
+      expect(mocks.asset.update).toHaveBeenCalledWith(expect.objectContaining({ width: 3840, height: 2160 }));
+      expect(mocks.event.emit).toHaveBeenCalledWith('AssetMetadataExtracted', {
+        assetId: asset.id,
+        userId: asset.ownerId,
+        source: 'upload',
+      });
+    });
+
+    it('should still scan packets for real-time streaming when background transcoding is disabled', async () => {
+      const asset = AssetFactory.create({ type: AssetType.Video });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { transcode: TranscodePolicy.Disabled, realtime: { enabled: true } },
+      });
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamHDR10);
+      mocks.media.probePackets.mockResolvedValue(emptyPackets);
+      mockReadTags({});
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      expect(mocks.media.probePackets).toHaveBeenCalledWith(asset.originalPath, 0);
+    });
+
+    it('should keep the existing probe for animated GIFs under the direct-play policy', async () => {
+      const asset = AssetFactory.create({ type: AssetType.Image, originalPath: '/photos/animated.gif' });
+      mocks.systemMetadata.get.mockResolvedValue({
+        ffmpeg: { transcode: TranscodePolicy.Disabled, realtime: { enabled: false } },
+      });
+      mocks.assetJob.getForMetadataExtraction.mockResolvedValue(getForMetadataExtraction(asset));
+      mocks.media.probe.mockResolvedValue(videoInfoStub.videoStreamHDR10);
+      mocks.media.probePackets.mockResolvedValue(emptyPackets);
+      mockReadTags({});
+
+      await sut.handleMetadataExtraction({ id: asset.id });
+
+      expect(mocks.media.probePackets).toHaveBeenCalledWith(asset.originalPath, 0);
     });
 
     it('should persist packet-derived HLS fields', async () => {
